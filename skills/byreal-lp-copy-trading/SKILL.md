@@ -19,11 +19,11 @@ description: "Copy strong CLMM positions on Byreal, manage lifecycle, auto-compo
 | Complexity | *** Multi-step automated |
 | Market | Byreal CLMM pools — pool selection delegated to the followed source wallet, subject to pool safety checks |
 | Cycle | Continuous (H) |
-| Min Capital | 100 USDC per position; 300 USDC recommended for multi-position or lower-latency tracking setups. **Enforced at startup** — see Startup Step 0. |
+| Min Capital | No minimum. 300 USDC recommended for multi-position or lower-latency tracking setups. |
 
 ## Published CLI Compatibility
 
-Validated against published `@byreal-io/byreal-cli-realclaw` `0.3.3` on 2026-04-01.
+Validated against published `@byreal-io/byreal-cli-realclaw`. Run `byreal-cli --version` to check installed version.
 
 - **Directly supported by the published CLI**: pool discovery, pool analysis, top positions within a pool, one-shot position copy, lifecycle management of **my** copied position (`analyze`, `increase`, `claim`, `close`) by **NFT mint**, and wallet-level polling of **other users' positions** via `positions list --user <wallet>`.
 - **Still not exposed as first-class commands**: dedicated `farmers top`, source-wallet event subscriptions, or source-wallet-specific real-time streams. Discovery remains pool-first; source-wallet tracking is implemented by polling wallet positions.
@@ -31,7 +31,7 @@ Validated against published `@byreal-io/byreal-cli-realclaw` `0.3.3` on 2026-04-
 - **Implication**: `position`, `pair`, and `address` modes are now implementable with published `byreal-cli` alone via wallet polling. Real-time subscriptions and zero-latency eventing still require an optional external watcher / indexer.
 - **Execution mode split**:
   - Main CLI `0.2.9`: local wallet model, `wallet address` exists, write commands use `--confirm` or `--unsigned-tx`.
-  - RealClaw CLI `0.3.3`: unsigned-tx model, top-level `--wallet-address` is required for write commands, and write subcommands do **not** expose `--confirm`.
+  - RealClaw CLI: unsigned-tx model, top-level `--wallet-address` is required for write commands, and write subcommands do **not** expose `--confirm`.
 
 ## Supported Pools (MVP)
 
@@ -192,7 +192,7 @@ Before EVERY open:
   actual_available = min(check_balance() - gas_reserve, remaining_budget)
   IF actual_available < 2 USDC: SKIP + LOG "BUDGET_EXHAUSTED"
   open_amount = min(target_amount, actual_available * 0.95)
-  IF opening a brand-new mirrored position AND open_amount < 100 USDC:
+  IF opening a brand-new mirrored position AND open_amount < 2 USDC:
     SKIP + LOG "MIN_POSITION_NOT_MET"
 ```
 
@@ -222,7 +222,7 @@ Normalize source-close config before start:
 
 ```
 # Write-command note:
-# - The primary runtime below assumes RealClaw CLI `0.3.3`.
+# - The primary runtime below assumes RealClaw CLI.
 # - Use top-level `--wallet-address <address>` for write commands and omit `--confirm`.
 # - Main CLI `0.2.9` compatibility examples remain in the appendix only.
 #
@@ -230,10 +230,7 @@ Normalize source-close config before start:
 
 0. GAS CHECK + CAPITAL GATE (hard block):
    IF wallet SOL < 0.01 SOL: BLOCK startup + WARN "Gas reserve below minimum (AGENTS.md §Risk Limits)"
-   byreal-cli wallet balance -o json → available_usdc
-   IF available_usdc < 100 USDC (min capital per position):
-     BLOCK startup. ALERT user: "Insufficient capital. Need ≥100 USDC, have {available_usdc}. Deposit and retry."
-     EXIT.
+   byreal-cli --wallet-address <agent_wallet_address> wallet balance -o json → available_usdc
    IF follow_mode != "position" AND available_usdc < 300 USDC:
      WARN user: "Multi-position tracking recommended ≥300 USDC. Proceed with {available_usdc}? [Yes / Deposit more]"
 
@@ -244,7 +241,9 @@ Normalize source-close config before start:
    # Path A: pool-first discovery → position mode (published CLI)
    byreal-cli pools list --sort-field volumeUsd24h --sort-type desc --page-size 10 -o json
    → choose candidate pool(s)
-   byreal-cli positions top-positions --pool <pool_address> --sort-field earned --status 0 -o json
+   # <skill_scripts> = this SKILL.md's directory + "/scripts"
+   bun <skill_scripts>/rank-candidates.ts --pool <pool_address> --page-size 20
+   → presents ranked candidates (already filtered: inRange, min tick width, health-scored)
    → user selects source position PDA
    Persist source identifiers from the selected row:
      source_position_address (required)
@@ -280,42 +279,43 @@ Normalize source-close config before start:
 
 4. INSPECT TARGET POSITION:
    Build candidate metadata from the active discovery path:
-     pool-first / top-positions path → use the selected `positions top-positions` row
-     wallet-first path               → use the shortlisted `positions list --user` rows
+     pool-first path → use the selected candidate from rank-candidates.ts output
+     wallet-first path → use the shortlisted `positions list --user` rows
    For each candidate, ensure source metadata includes:
-     source_position_address
-     source_wallet_address
+     source_position_address (= positionAddress from script output)
+     source_wallet_address   (= walletAddress from script output)
      pair
      poolAddress
      tickLower / tickUpper
+   When presenting candidates to user, show from script output:
+     Est. daily fee: $X.XX (estFeeDailyUsd, based on 7d avg pool fees)
+     Range health: XX% (rangeHealthPct, price position within tick range)
+     IF nearBoundary == true: "⚠ Near boundary, high risk of going out of range"
+     TVL: $X (liquidityUsd)
+     Copies: N (copies)
    Optionally preview each candidate with:
    byreal-cli positions copy --position <candidate.source_position_address> --amount-usd <amount_usd> --dry-run -o json
 
 4b. RANK COPY CANDIDATES:
-   HARD FILTERS:
-     status == open
-     inRange == true
-     liquidityUsd >= 1
-     source_position_address is present / copyable
-     pool passes safety gate
-     position age >= 10 minutes if age is available
-   SOFT RANKING (highest first):
-     1. higher earned fees / realized PnL / APR
-     2. higher copies count / bonus score
-     3. newer or longer-surviving positions if age is available
-   Each shortlisted candidate must carry:
-     source_position_address
-     source_wallet_address
-     pair
-     poolAddress
-     tickLower / tickUpper
+   For pool-first path:
+     rank-candidates.ts already handles filtering and ranking:
+       - inRange == true, status == open, tick width >= 100
+       - Scored by: effective_liquidity × range_health_factor
+       - Sorted by estimated daily fee (descending)
+     Use the script output order directly.
+   For wallet-first path:
+     Apply hard filters on `positions list --user` results:
+       status == open
+       inRange == true
+       liquidityUsd >= 1
+       source_position_address is present / copyable
    If a candidate does not expose a copyable `source_position_address`, SKIP + LOG "SKIP_NO_SOURCE_POSITION_PDA"
    LIMIT initial shortlist to:
      position mode: exactly 1 user-selected position
      pair mode: source wallet positions filtered to target_pair
      address mode: source wallet positions subject to budget / max_positions
-   IF ranked shortlist is empty after hard filters:
-     BLOCK startup. ALERT user: "No copyable source positions passed the safety and data checks."
+   IF shortlist is empty:
+     BLOCK startup. ALERT user: "当前池内无可用候选仓位。建议查看其他池子，或等待价格回归后重试。"
 
 5. POOL SAFETY GATE (for each position to copy):
    byreal-cli pools info <pool> -o json    → pool metadata / static fields
@@ -330,7 +330,7 @@ Normalize source-close config before start:
 7. EXECUTE INITIAL COPY:
    FOR each target_position in the ranked shortlist passing safety gate:
      Apply Position Budget Rules to determine open_amount
-     IF open_amount < 100 USDC: SKIP + LOG "MIN_POSITION_NOT_MET"
+     IF open_amount < 2 USDC: SKIP + LOG "MIN_POSITION_NOT_MET"
      byreal-cli positions copy --position <target_position.source_position_address> \
        --amount-usd <open_amount> --dry-run -o json
      THEN:
@@ -558,7 +558,7 @@ FOR each pos_id in pure_new:
       IF multiple new this cycle: per_position = remaining / count
       Pool safety gate
       Actual balance check (per Position Budget Rules)
-      IF open_amount < 100 USDC: SKIP + LOG "MIN_POSITION_NOT_MET"
+      IF open_amount < 2 USDC: SKIP + LOG "MIN_POSITION_NOT_MET"
       Execute copy using `source_position_pda`
   ELSE:
     ALERT user
@@ -672,7 +672,7 @@ IF local_state.pending_user_decision == "source_closed":
 
 **Execution mode note**:
 - Main CLI (`@byreal-io/byreal-cli` `0.2.9`): write commands support `--confirm`.
-- RealClaw (`@byreal-io/byreal-cli-realclaw` `0.3.3`): pass top-level `--wallet-address <address>` and treat write commands as unsigned-tx generation; no per-command `--confirm`.
+- RealClaw (`@byreal-io/byreal-cli-realclaw`): pass top-level `--wallet-address <address>` and treat write commands as unsigned-tx generation; no per-command `--confirm`.
 
 **Key field names** (camelCase, not snake_case):
 
@@ -694,7 +694,9 @@ Persist the identifiers according to current CLI semantics:
 # Discovery / analysis (both packages)
 byreal-cli pools list --sort-field volumeUsd24h --sort-type desc --page-size 10 -o json
 byreal-cli positions list --user <source_wallet_address> -o json
-byreal-cli positions top-positions --pool <pool_address> --sort-field earned --status 0 -o json
+bun <skill_scripts>/rank-candidates.ts --pool <pool_address> --page-size 20
+# Raw discovery (used internally by rank-candidates.ts):
+# byreal-cli positions top-positions --pool <pool_address> --sort-field liquidity --status 0 -o json
 byreal-cli pools analyze <pool_address> -o json
 
 # Main CLI execute path (`@byreal-io/byreal-cli` 0.2.9)
@@ -707,10 +709,9 @@ byreal-cli positions claim --nft-mints <nft_mint_address> -o json
 byreal-cli positions increase --nft-mint <nft_mint_address> --amount-usd <usd> --confirm -o json
 byreal-cli positions close --nft-mint <nft_mint_address> --confirm -o json
 byreal-cli swap execute --input-mint <mint_in> --output-mint <mint_out> --amount <amt> --slippage <bps> --confirm -o json
-byreal-cli wallet address -o json
 byreal-cli wallet balance -o json
 
-# RealClaw execute path (`@byreal-io/byreal-cli-realclaw` 0.3.3)
+# RealClaw execute path (`@byreal-io/byreal-cli-realclaw`)
 byreal-cli --wallet-address <wallet> positions copy --position <source_position_pda> --amount-usd <usd> -o json
 byreal-cli --wallet-address <wallet> positions open --pool <pool> --price-lower <lo> --price-upper <hi> --amount-usd <usd> -o json
 byreal-cli positions analyze <nft_mint_address> -o json
@@ -718,7 +719,7 @@ byreal-cli --wallet-address <wallet> positions claim --nft-mints <nft_mint_addre
 byreal-cli --wallet-address <wallet> positions increase --nft-mint <nft_mint_address> --amount-usd <usd> -o json
 byreal-cli --wallet-address <wallet> positions close --nft-mint <nft_mint_address> -o json
 byreal-cli --wallet-address <wallet> swap execute --input-mint <mint_in> --output-mint <mint_out> --amount <amt> --slippage <bps> -o json
-byreal-cli wallet balance -o json
+byreal-cli --wallet-address <wallet> wallet balance -o json
 ```
 
 ## Example Configurations

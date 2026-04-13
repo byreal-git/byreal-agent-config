@@ -58,8 +58,8 @@ description: "Execute token swaps outside Byreal pools via Jupiter v6 aggregator
 
 4. EXECUTE:
    POST Jupiter Swap API → serialized transaction
-   Sign via agent-token
-   Submit to RPC with preflight checks
+   Hand serialized transaction to agent-token for signing + broadcast
+   Wait for tx signature / confirmed result from agent-token
    Verify: check token balance after tx confirms
 
 5. ON FAILURE:

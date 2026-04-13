@@ -397,7 +397,7 @@ Track and report:
 
 ## Byreal CLI Commands
 
-Primary runtime is RealClaw CLI `0.3.3`. Use `--wallet-address <agent_wallet_address>` for all write commands.
+Primary runtime is RealClaw CLI. Use `--wallet-address <agent_wallet_address>` for all write commands.
 
 ```bash
 # List pools (read-only, no --wallet-address needed)

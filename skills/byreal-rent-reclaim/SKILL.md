@@ -53,8 +53,8 @@ description: "Close empty SPL token accounts to reclaim SOL rent deposits."
 
 3. EXECUTE:
    Batch closeAccount instructions (max 20 per tx to stay within CU limit)
-   Sign via agent-token
-   Submit
+   Hand unsigned transaction to agent-token for signing + broadcast
+   Wait for tx signature / confirmed result from agent-token
 
 4. REPORT:
    "Closed {n} empty token accounts. Recovered {x} SOL (~${usd})."
